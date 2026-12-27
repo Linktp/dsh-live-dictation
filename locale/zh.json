@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "按住 Alt 语音输入",
-    "description": "按住 Alt 说话：文字边说边出现在输入框里，整段持续自我修正，松开即定稿。",
+    "title": "按住说话 · 实时听写",
+    "description": "按住 Alt 或自选快捷键，文字直接写入会话输入框。整段持续修正，松手定稿，不自动发送。",
     "detail": "docs/DETAIL.md"
   }
 }

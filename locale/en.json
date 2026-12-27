@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Live push-to-talk dictation",
-    "description": "Hold Alt and speak: the transcript appears in the composer as you talk, keeps refining the whole utterance, and settles when you release the key.",
-    "detail": "docs/DETAIL.md"
+    "description": "Hold Alt or your chosen shortcut to refine text directly in the composer. Release to finalize without sending.",
+    "detail": "docs/DETAIL.en.md"
   }
 }

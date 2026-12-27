@@ -1,0 +1,6 @@
+# Keep the 0.2.0 npm tarball reproducible on Windows and Unix.
+* text=auto eol=lf
+/LICENSE text eol=crlf
+/index.js text eol=crlf
+/icon.svg text eol=crlf
+/cordis.patch.yml text eol=crlf

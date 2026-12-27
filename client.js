@@ -1,251 +1,126 @@
-/**
- * Push-to-talk: hold Alt to dictate, with the transcript refining in the composer while
- * you speak. A headless indicator occupies `conversation.input.right` and owns the
- * composer `inputActions` for the active Session.
- */
+/** DSH Web client module. No build step or external speech client. */
 window.__ModuleLoader__.load({
   id: 'dsh-live-dictation',
   factory(require) {
     const React = require('react')
     const h = React.createElement
-
     const RATE = 16000
-    const TICK_MS = 300
-    const MIN_WINDOW_MS = 350
-    const MAX_WINDOW_MS = 60000
-    // New audio required before the whole utterance is transcribed again.
-    const GROWTH_MS = 1200
+    const MAX_SAMPLES = 60 * RATE
+    const TAIL = 2400 // 150 ms silence on release, within the Host's limits
+    const MIN_SAMPLES = 2400
+    const TICK = 200
+    const HOTKEYS = ['Alt', 'F8', 'F9', 'off']
+    const PREF = 'dsh-live-dictation.hotkey'
+    const EDITOR = '[contenteditable="true"],[contenteditable="plaintext-only"]'
+    const CARD = '[data-composer-card]'
+    const BUSY = new Set(['adjudicating', 'submitting', 'sending'])
 
-    const MODIFIERS = new Set(['Alt', 'AltGraph', 'Control', 'Shift', 'Meta', 'CapsLock', 'OS'])
+    const zh = {
+      hint: '按住麦克风或快捷键说话，松开定稿，Esc 取消',
+      shortcut: '听写快捷键（仅在会话输入框内生效）', off: '仅按钮', mouse: '按住',
+      starting: '正在打开麦克风…', recording: '正在听', cloud: '云端', finishing: '正在定稿…',
+      waiting: '识别较慢，仍在录音', preparing: '请先在语音输入设置中准备好模型',
+      unavailable: '请检查麦克风或关闭占用它的应用', denied: '请在系统或浏览器中允许麦克风权限',
+      lost: '麦克风已断开或停止响应', noService: '请在 DSH 设置中启用可用的语音服务',
+      limit: '已到录音上限，正在定稿…', tooSmall: '语音服务的录音上限过小',
+      busy: '请先激活可编辑的会话输入框', conflict: '草稿已变化，已停止改写',
+      cancelled: '已取消', interrupted: '听写已中断', empty: '没有识别到语音',
+      failed: '定稿失败，请检查语音服务', timeout: '语音服务响应超时',
+      kept: '已保留上次识别的草稿', short: '请按住说话', temporary: '设置仅本次生效',
+    }
+    const en = {
+      hint: 'Hold the microphone or shortcut to speak. Release to finish. Esc cancels.',
+      shortcut: 'Dictation shortcut in the composer', off: 'Button only', mouse: 'Hold',
+      starting: 'Opening mic…', recording: 'Listening', cloud: 'Cloud', finishing: 'Finishing…',
+      waiting: 'Slow recognition. Still recording.', preparing: 'Prepare the model in Voice Input settings first.',
+      unavailable: 'Check your microphone or close apps using it.', denied: 'Allow microphone access in the browser or OS.',
+      lost: 'Microphone disconnected or stalled.', noService: 'Enable a speech provider in DSH settings.',
+      limit: 'Time limit reached. Finishing…', tooSmall: 'Speech service recording limit is too small.',
+      busy: 'Focus an editable composer first.', conflict: 'Draft changed. Dictation stopped.',
+      cancelled: 'Cancelled', interrupted: 'Dictation interrupted', empty: 'No speech detected.',
+      failed: 'Final pass failed. Check Voice Input.', timeout: 'Speech service timed out.',
+      kept: 'Last draft kept.', short: 'Hold to speak', temporary: 'Setting applies to this session only.',
+    }
+    function labels() {
+      return /^zh/i.test(document.documentElement.lang || navigator.language || '') ? zh : en
+    }
 
-    const NS = 'push-to-talk'
-
-    /** Bilingual copy without depending on a locale service API. */
-    const copy = (() => {
-      const language = ((document.documentElement.lang || '') || (navigator.language || 'en')).toLowerCase()
-      const zh = language.indexOf('zh') === 0
-      return zh ? {
-        starting: '正在打开麦克风…',
-        recording: '按住 Alt 说话',
-        transcribing: '正在转写…',
-        preparing: '正在准备语音模型，完成后即可继续',
-        denied: '麦克风被拒绝：请在系统设置中允许本应用使用麦克风',
-        unavailable: '无法访问麦克风',
-        noService: '语音服务不可用：请先在插件设置中启用语音输入',
-        failed: '转写失败',
-        altKey: 'Alt',
-        hint: '按住 Alt 或按住麦克风说话',
-        notReady: '输入框还没准备好：点一下输入框再试',
-        busy: '输入框正忙，稍后再试',
-      } : {
-        starting: 'Opening microphone…',
-        recording: 'Listening… (release Alt to finish)',
-        transcribing: 'Transcribing…',
-        preparing: 'Preparing the speech model; keep holding or retry shortly',
-        denied: 'Microphone denied: allow this app to record audio in system settings',
-        unavailable: 'Microphone unavailable',
-        noService: 'Speech service unavailable: enable voice input in plugin settings',
-        failed: 'Transcription failed',
-        altKey: 'Alt',
-        hint: 'Hold Alt or hold the microphone to dictate',
-        notReady: 'The composer is not ready: click into it and try again',
-        busy: 'The composer is busy; try again in a moment',
+    function base64(bytes) {
+      if (typeof bytes.toBase64 === 'function') return bytes.toBase64()
+      const parts = []
+      for (let i = 0; i < bytes.length; i += 8192) {
+        parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)))
       }
-    })()
+      return btoa(parts.join(''))
+    }
 
-    let ctxRef = null
-    let speechRef = null
-    let speechDiag = ''
-    let actions = null
-    let locked = false
-    let run = null
-    let generation = 0
-    let altHeld = false
-    let pointerHeld = false
-
-    // ------------------------------------------------------------------ store
-
-    const store = (() => {
-      let snapshot = { phase: 'idle', text: '', error: '', partial: '', elapsedMs: 0, seen: '' }
-      const listeners = new Set()
-      return {
-        get: () => snapshot,
-        set(patch) {
-          snapshot = { ...snapshot, ...patch }
-          for (const listener of listeners) listener()
-        },
-        subscribe(listener) {
-          listeners.add(listener)
-          return () => { listeners.delete(listener) }
-        },
-      }
-    })()
-
-    // ------------------------------------------------------------- utilities
-
-    function speech() {
-      if (speechRef) return speechRef
-      if (!ctxRef) { speechDiag = 'no ctx'; return undefined }
-      const notes = []
-      let remote
-      try {
-        remote = ctxRef.remote
-      } catch (_error) {
-        remote = undefined
-        notes.push('remote=gated')
-      }
-      if (!remote && ctxRef.get) {
-        try {
-          remote = ctxRef.get('remote')
-          notes.push('remote=get')
-        } catch (error) {
-          notes.push('remote get failed: ' + failureText(error, '?'))
+    /**
+     * Quantize each sample once. A pass rewrites just the RIFF lengths before
+     * synchronously encoding a view. The unused capacity doubles as zero padding.
+     */
+    class Wave {
+      constructor(inputRate, catalog) {
+        const { maxDurationSeconds = 120, maxAudioBytes = Infinity } = catalog
+        this.limit = Math.min(MAX_SAMPLES, Math.floor(maxDurationSeconds * RATE), Math.floor((maxAudioBytes - 44) / 2))
+        if (!(this.limit >= MIN_SAMPLES)) throw new Error('tooSmall')
+        if (!Number.isFinite(inputRate) || inputRate <= 0) throw new Error('unavailable')
+        this.tail = Math.min(MAX_SAMPLES + TAIL, Math.floor(maxDurationSeconds * RATE), Math.floor((maxAudioBytes - 44) / 2))
+        this.inputRate = this.remaining = inputRate
+        this.sum = this.count = this.peak = 0
+        this.grow(Math.min(4 * RATE, this.tail))
+        const header = this.view
+        for (const [pos, tag] of [[0, 'RIFF'], [8, 'WAVEfmt '], [36, 'data']]) {
+          for (let i = 0; i < tag.length; i++) header.setUint8(pos + i, tag.charCodeAt(i))
         }
-      }
-      // The Host Remote namespace is gated: reading `.speech` throws unless the caller
-      // injected `remote.speech`, so this stays inside try/catch.
-      try {
-        if (remote && remote.speech) return remote.speech
-      } catch (error) {
-        notes.push('speech=gated')
-      }
-      try {
-        if (ctxRef.get) {
-          const direct = ctxRef.get('remote.speech')
-          if (direct) return direct
-          notes.push('get(remote.speech)=empty')
-        }
-      } catch (error) {
-        notes.push('get(remote.speech) failed: ' + failureText(error, '?'))
-      }
-      notes.push('inject=' + (typeof ctxRef.inject === 'function' ? 'available' : 'missing'))
-      speechDiag = notes.join('; ')
-      return undefined
-    }
-
-    function failureText(error, fallback) {
-      if (!error) return fallback || copy.failed
-      if (typeof error === 'string') return error
-      if (error.message) return error.message
-      return fallback || copy.failed
-    }
-
-    /** Encode mono 16 kHz samples as the canonical PCM16 WAV the Host validates. */
-    function encodeWave(samples) {
-      const bytes = new Uint8Array(44 + samples.length * 2)
-      const view = new DataView(bytes.buffer)
-      const text = (at, value) => { for (let i = 0; i < value.length; i++) bytes[at + i] = value.charCodeAt(i) }
-      text(0, 'RIFF'); view.setUint32(4, bytes.length - 8, true); text(8, 'WAVE'); text(12, 'fmt ')
-      view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
-      view.setUint32(24, 16000, true); view.setUint32(28, 32000, true)
-      view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, 'data')
-      view.setUint32(40, samples.length * 2, true)
-      for (let i = 0; i < samples.length; i++) {
-        const value = Math.max(-1, Math.min(1, samples[i]))
-        view.setInt16(44 + i * 2, Math.round(value * (value < 0 ? 32768 : 32767)), true)
-      }
-      return bytes
-    }
-
-    function audioBase64(bytes) {
-      let text = ''
-      for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192))
-      return btoa(text)
-    }
-
-    function join(a, b) {
-      const out = new Float32Array(a.length + b.length)
-      out.set(a, 0)
-      out.set(b, a.length)
-      return out
-    }
-
-    /** Streaming box-filter resampler from the device rate to 16 kHz. */
-    class Resampler {
-      constructor(inputRate) {
-        this.ratio = inputRate / RATE
-        this.carry = new Float32Array(0)
-        this.position = 0
+        header.setUint32(16, 16, true)
+        header.setUint16(20, 1, true)
+        header.setUint16(22, 1, true)
+        header.setUint32(24, RATE, true)
+        header.setUint32(28, RATE * 2, true)
+        header.setUint16(32, 2, true)
+        header.setUint16(34, 16, true)
       }
 
-      push(input) {
-        const data = this.carry.length === 0 ? input.slice() : join(this.carry, input)
-        const ratio = this.ratio
-        let position = this.position
-        const output = new Float32Array(Math.max(0, Math.floor((data.length - position) / ratio)))
-        let written = 0
-        while (position + ratio <= data.length) {
-          const from = position
-          const to = position + ratio
-          let sum = 0
-          let weight = 0
-          for (let i = Math.floor(from); i < Math.ceil(to); i++) {
-            const overlap = Math.min(i + 1, to) - Math.max(i, from)
-            if (overlap > 0) { sum += data[i] * overlap; weight += overlap }
+      grow(samples) {
+        const bytes = new Uint8Array(44 + samples * 2)
+        if (this.bytes) bytes.set(this.bytes)
+        this.bytes = bytes
+        this.view = new DataView(bytes.buffer)
+        this.capacity = samples
+      }
+
+      // Integer overlap weights carry fractional sample boundaries across callbacks.
+      push(data) {
+        let peak = 0
+        for (let i = 0; i < data.length && this.count < this.limit; i++) {
+          const value = data[i]
+          peak = Math.max(peak, Math.abs(value))
+          let left = RATE
+          while (left > 0 && this.count < this.limit) {
+            const weight = Math.min(left, this.remaining)
+            this.sum += value * weight
+            left -= weight
+            this.remaining -= weight
+            if (this.remaining > 0) break
+            if (this.count === this.capacity) this.grow(Math.min(this.tail, this.capacity * 2))
+            const v = Math.max(-1, Math.min(1, this.sum / this.inputRate))
+            this.view.setInt16(44 + this.count * 2, Math.round(v * (v < 0 ? 32768 : 32767)), true)
+            this.count++
+            this.sum = 0
+            this.remaining = this.inputRate
           }
-          output[written++] = weight > 0 ? sum / weight : 0
-          position = to
         }
-        const consumed = Math.floor(position)
-        this.position = position - consumed
-        this.carry = data.length > consumed ? data.slice(consumed) : new Float32Array(0)
-        return written === output.length ? output : output.subarray(0, written)
+        this.peak = Math.max(this.peak, peak)
+      }
+
+      encode(final) {
+        const n = Math.min(this.tail, this.count + (final ? TAIL : 0))
+        if (n > this.capacity) this.grow(n)
+        this.view.setUint32(4, 36 + n * 2, true)
+        this.view.setUint32(40, n * 2, true)
+        return base64(this.bytes.subarray(0, 44 + n * 2))
       }
     }
-
-    // ------------------------------------------------------- audio buffer ops
-
-    function append(current, samples) {
-      if (samples.length === 0) return
-      current.chunks.push(new Float32Array(samples))
-      current.total += samples.length
-    }
-
-    /** Copy the absolute sample range [start, end) out of the retained chunks. */
-    function slice(current, start, end) {
-      const length = Math.max(0, end - start)
-      const out = new Float32Array(length)
-      let written = 0
-      let offset = current.base
-      for (const chunk of current.chunks) {
-        const chunkEnd = offset + chunk.length
-        if (chunkEnd > start && offset < end) {
-          const from = Math.max(start, offset) - offset
-          const to = Math.min(end, chunkEnd) - offset
-          out.set(chunk.subarray(from, to), written)
-          written += to - from
-        }
-        offset = chunkEnd
-        if (offset >= end) break
-      }
-      return out
-    }
-
-    // ------------------------------------------------------------- transcriber
-
-    async function catalogOf(remote) {
-      const result = await remote.catalog()
-      if (!result || !result.ok) throw new Error(failureText(result && result.error, copy.failed))
-      return result.value
-    }
-
-    async function transcribeSamples(current, remote, samples) {
-      const wave = encodeWave(samples)
-      if (current.catalog.maxAudioBytes && wave.byteLength > current.catalog.maxAudioBytes) {
-        throw new Error(copy.failed)
-      }
-      const selection = current.catalog.selection || {}
-      const request = { audioBase64: audioBase64(wave), providerId: selection.providerId, language: selection.language }
-      const result = await remote.transcribe(request, current.abort.signal)
-      if (!result || !result.ok) throw new Error(failureText(result && result.error, copy.failed))
-      return String(result.value.text || '').replace(/\s+/g, ' ').trim()
-    }
-
-    function transcribeRange(current, remote, start, end) {
-      return transcribeSamples(current, remote, slice(current, start, end))
-    }
-
-    // -------------------------------------------------------------- composer
 
     /**
      * Characters that cannot start a Chinese sentence. The recognizer punctuates every
@@ -259,7 +134,7 @@ window.__ModuleLoader__.load({
 
     /** Normalize model output for inline insertion: spacing and punctuation repair. */
     function tidy(text) {
-      let out = String(text || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()
+      let out = String(text || '').replace(/[\uE100-\uE11D\uFFFC]/gu, '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()
       if (!out) return ''
       // Chinese text carries no spaces inside a run of characters and none around its
       // punctuation; spaces only belong between Latin words or next to Latin words.
@@ -278,511 +153,494 @@ window.__ModuleLoader__.load({
       return out.replace(/\s+$/, '')
     }
 
-    /**
-     * Replace the tracked partial region with `text`; an empty text clears it.
-     * Re-anchors at the caret when another edit invalidated the region.
-     */
-    function writePartial(current, text) {
-      const api = current.actions
-      if (!api) return false
-      if (current.region) {
-        const revision = api.captureInsertion().draftRev
-        if (api.insertText(text, { start: current.region.start, end: current.region.end, draftRev: revision })) {
-          current.region.end = current.region.start + text.length
-          current.partial = text
-          current.touched = true
-          store.set({ partial: text })
-          return true
+    function safely(fn) {
+      try { return fn() } catch { return undefined }
+    }
+
+    function stopTracks(stream) {
+      for (const track of stream?.getTracks() ?? []) safely(() => track.stop())
+    }
+
+    /** Do not await close(): the microphone must be off even if Web Audio hangs. */
+    function closeCapture(r) {
+      clearInterval(r.tick)
+      clearTimeout(r.startTimer)
+      clearTimeout(r.holdTimer)
+      clearTimeout(r.deadline)
+      if (r.processor) r.processor.onaudioprocess = null
+      for (const track of r.stream?.getTracks() ?? []) track.onended = null
+      for (const node of [r.source, r.processor, r.gain, r.sink]) safely(() => node?.disconnect())
+      stopTracks(r.stream)
+      stopTracks(r.sink?.stream)
+      if (r.context) safely(() => Promise.resolve(r.context.close()).catch(() => {}))
+      r.stream = r.sink = r.source = r.processor = r.gain = r.context = null
+    }
+
+    function service(ctx) {
+      return safely(() => ctx.get('remote.speech')) || safely(() => ctx.remote.speech)
+        || safely(() => ctx.get('remote').speech)
+    }
+
+    function checkCatalog(result) {
+      if (!result?.ok || !result.value) throw new Error('noService')
+      const catalog = result.value
+      if (Array.isArray(catalog.providers)) {
+        const selected = catalog.providers.find(p => p.id === catalog.selection?.providerId)
+        if (!selected) throw new Error('noService')
+        const phase = selected.preparation?.phase
+        if (phase && !['ready', 'standby', 'waking'].includes(phase)) {
+          throw new Error(phase === 'unavailable' ? 'noService' : 'preparing')
         }
-        current.region = null
+        return { ...catalog, cloud: selected.location === 'cloud' }
       }
-      if (text === '') return true
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const caret = api.captureInsertion()
-        if (api.insertText(text, { start: caret.start, end: caret.start, draftRev: caret.draftRev })) {
-          current.region = { start: caret.start, end: caret.start + text.length }
-          current.partial = text
-          current.touched = true
-          store.set({ partial: text })
-          return true
-        }
-      }
-      return false
+      return catalog
     }
-
-    // ------------------------------------------------------------ capture I/O
-
-    async function openCapture(current) {
-      const media = navigator.mediaDevices
-      if (!media || !media.getUserMedia) throw new Error(copy.unavailable)
-      let stream
-      try {
-        stream = await media.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-          video: false,
-        })
-      } catch (error) {
-        const denied = error && (error.name === 'NotAllowedError' || error.name === 'SecurityError')
-        throw new Error(denied ? copy.denied : copy.unavailable)
-      }
-      if (current.stopping) { stream.getTracks().forEach((track) => track.stop()); throw new Error('cancelled') }
-      const context = new AudioContext()
-      try { if (context.state === 'suspended' && context.resume) await context.resume() } catch (_error) { /* keep going */ }
-      const source = context.createMediaStreamSource(stream)
-      const processor = context.createScriptProcessor(4096, 1, 1)
-      const mute = context.createGain()
-      mute.gain.value = 0
-      const resampler = new Resampler(context.sampleRate)
-      processor.onaudioprocess = (event) => {
-        if (run !== current || current.stopping) return
-        append(current, resampler.push(event.inputBuffer.getChannelData(0)))
-      }
-      // Sink into a MediaStream destination rather than the speakers: connecting to
-      // `context.destination` makes Chromium bypass echo cancellation, which let speaker
-      // output leak back into the transcript.
-      const sink = context.createMediaStreamDestination()
-      source.connect(processor)
-      processor.connect(mute)
-      mute.connect(sink)
-      current.capture = { stream, context, source, processor, mute, sink }
-    }
-
-    async function closeCapture(current) {
-      const capture = current.capture
-      current.capture = null
-      if (!capture) return
-      try { capture.processor.onaudioprocess = null } catch (_error) { /* ignore */ }
-      try { capture.processor.disconnect(); capture.source.disconnect(); capture.mute.disconnect() } catch (_error) { /* ignore */ }
-      try { capture.sink.disconnect() } catch (_error) { /* ignore */ }
-      try { capture.stream.getTracks().forEach((track) => track.stop()) } catch (_error) { /* ignore */ }
-      try { if (capture.context.state !== 'closed') await capture.context.close() } catch (_error) { /* ignore */ }
-    }
-
-    // ----------------------------------------------------------------- flow
 
     function dialogOpen() {
-      const nodes = document.querySelectorAll('[role="dialog"], [aria-modal="true"]')
-      for (const node of nodes) {
-        if (!node || node.nodeType !== 1) continue
+      for (const node of document.querySelectorAll('[role="dialog"],[aria-modal="true"],dialog[open]')) {
         const style = window.getComputedStyle(node)
         if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue
         const rect = node.getBoundingClientRect()
-        if (rect.width < 2 || rect.height < 2) continue
-        return true
+        if (rect.width && rect.height) return true
       }
       return false
     }
 
-    function begin() {
-      if (run) return
+    function visible(owner) {
+      const button = owner.button.current
+      return button?.isConnected && button.getClientRects().length && !document.hidden
+    }
+
+    function writable(owner) {
+      if (owner.locked || !visible(owner)) return false
+      const card = owner.button.current.closest(CARD)
+      return !card || Boolean(card.querySelector(EDITOR))
+    }
+
+    /** The Host updates its content revision synchronously after a successful edit.
+     * Never borrow a fresh revision for an old range or retry at a new caret. */
+    function hasRevision(r) {
+      return safely(() => r.owner.api.captureInsertion().draftRev === r.span.draftRev)
+    }
+
+    function replace(r, text) {
+      if (!writable(r.owner) || !hasRevision(r)) return false
+      if (text === r.partial) return true
+      r.writing = true
       try {
-        if (!actions) { store.set({ phase: 'idle', error: copy.notReady }); return }
-        if (locked) { store.set({ phase: 'idle', error: copy.busy }); return }
-        if (dialogOpen()) { store.set({ phase: 'idle', error: copy.busy }); return }
-        const remote = speech()
-        if (!remote) {
-          store.set({ phase: 'idle', error: copy.noService + (speechDiag ? ' · ' + speechDiag : '') })
-          return
+        const api = r.owner.api
+        if (!api.insertText(text, { ...r.span })) return false
+        const { draftRev } = api.captureInsertion()
+        if (draftRev !== r.span.draftRev + 1) return false
+        r.span = { start: r.span.start, end: r.span.start + text.length, draftRev }
+        r.partial = text
+        return true
+      } catch {
+        return false
+      } finally {
+        r.writing = false
+      }
+    }
+
+    // One lifetime per plugin application. Runs keep ownership through finalization.
+    function controller(ctx) {
+      const owners = new Set()
+      let run = null, injected, composing = false
+      let hotkey = safely(() => window.localStorage.getItem(PREF))
+      if (!HOTKEYS.includes(hotkey)) hotkey = 'Alt'
+
+      function show(owner, state) {
+        clearTimeout(owner.noticeTimer)
+        if (!owners.has(owner)) return
+        const view = { phase: 'idle', ...state }
+        owner.update(view)
+        if (view.phase === 'idle' && view.code) {
+          owner.noticeTimer = setTimeout(() => owner.update({ phase: 'idle' }), 4800)
         }
-        const current = {
-          id: ++generation,
-          actions,
-          remote,
-          catalog: null,
-          chunks: [],
-          base: 0,
-          total: 0,
-          segStart: 0,
-          region: null,
-          partial: '',
-          touched: false,
-          tail: '',
-          lastPassEnd: 0,
-          inflight: false,
-          stopping: false,
-          cancelled: false,
-          capture: null,
-          timer: 0,
-          abort: new AbortController(),
-          startedAt: Date.now(),
-        }
-        run = current
-        store.set({ phase: 'starting', text: '', error: '', partial: '', elapsedMs: 0 })
-        void boot(current)
-      } catch (error) {
+      }
+
+      function end(r, code, withdraw = false) {
+        if (run !== r) return
         run = null
-        store.set({ phase: 'idle', error: failureText(error, copy.failed) })
-      }
-    }
-
-    async function boot(current) {
-      try {
-        current.catalog = await catalogOf(current.remote)
-        const provider = (current.catalog.providers || []).find((item) => item.id === current.catalog.selection.providerId)
-        const phase = provider && provider.preparation ? provider.preparation.phase : 'ready'
-        if (phase === 'unprepared') {
-          store.set({ phase: 'starting', error: copy.preparing })
-          try { await current.remote.prepare(current.catalog.selection.providerId) } catch (_error) { /* queued */ }
-        } else if (phase === 'failed') {
-          throw new Error(copy.failed)
+        clearTimeout(r.handoff)
+        r.job?.abort()
+        closeCapture(r)
+        r.wave = null
+        if (withdraw && r.partial && !replace(r, '')) code = 'conflict'
+        const button = r.owner.button.current
+        if (r.pointer != null && button?.hasPointerCapture?.(r.pointer)) {
+          safely(() => button.releasePointerCapture(r.pointer))
         }
-        if (run !== current) return
-        await openCapture(current)
-      } catch (error) {
-        const cancelled = current.stopping
-        if (run === current) run = null
-        await closeCapture(current)
-        if (!cancelled) store.set({ phase: 'idle', error: failureText(error, copy.failed) })
-        return
+        show(r.owner, { code, kept: Boolean(r.partial && code && code !== 'conflict') })
       }
-      if (run !== current) { await closeCapture(current); return }
-      store.set({ phase: 'recording' })
-      current.timer = setInterval(() => { void tick(current) }, TICK_MS)
-    }
 
-    async function tick(current) {
-      if (run !== current || current.inflight || current.stopping) return
-      const end = current.total
-      const length = end - current.segStart
-      if (length < RATE * (MIN_WINDOW_MS / 1000)) return
-      if (length >= RATE * (MAX_WINDOW_MS / 1000)) {
-        void stop('keyup').catch(() => undefined)
-        return
+      function valid(r) {
+        if (run !== r) return false
+        if (!writable(r.owner) || dialogOpen()) end(r, 'interrupted')
+        else if (!hasRevision(r)) end(r, 'conflict')
+        return run === r
       }
-      // Re-transcribe the utterance from its start, so one pass refines the whole
-      // sentence instead of locking in short fragments. The required growth widens with
-      // the utterance, so a long hold does not queue slower and slower passes.
-      const growth = Math.max(GROWTH_MS, Math.min(4000, (length / RATE) * 250))
-      if (current.lastPassEnd > 0 && end - current.lastPassEnd < RATE * (growth / 1000)) return
-      current.inflight = true
-      try {
-        const text = await transcribeRange(current, current.remote, current.segStart, end)
-        if (run !== current || current.stopping) return
-        current.lastPassEnd = end
-        if (text) {
-          writePartial(current, tidy(text))
-          current.tail = text.slice(-1)
+
+      async function recognize(r, final) {
+        const job = new AbortController()
+        r.job = job
+        const deadline = setTimeout(() => job.abort(), final ? 30000 : 12000)
+        try {
+          const selection = r.catalog.selection || {}
+          const request = {
+            audioBase64: r.wave.encode(final),
+            providerId: selection.providerId,
+            language: selection.language,
+          }
+          // Bound even a transport that ignores AbortSignal. Never show raw server errors.
+          const aborted = new Promise((_, reject) => {
+            job.signal.addEventListener('abort', () => reject(new Error('timeout')), { once: true })
+          })
+          const result = await Promise.race([r.remote.transcribe(request, job.signal), aborted])
+          if (!result?.ok) throw new Error('failed')
+          return tidy(result.value?.text)
+        } finally {
+          clearTimeout(deadline)
+          if (r.job === job) r.job = null
         }
-        store.set({ text: text || '', error: '' })
-      } catch (error) {
-        if (current.abort.signal.aborted) return
-        store.set({ error: failureText(error, copy.failed) })
-      } finally {
-        current.inflight = false
       }
-    }
 
-    /** Write through the composer, tolerating a composer that is already gone. */
-    function safePartial(current, text) {
-      try {
-        writePartial(current, text)
-      } catch (_error) {
-        // The Session's composer may have been disposed while capture was still open.
+      async function preview(r) {
+        const started = performance.now()
+        try {
+          const text = await recognize(r, false)
+          if (!valid(r)) return
+          r.slow = false
+          if (text && !replace(r, text)) end(r, 'conflict')
+        } catch {
+          r.slow = true
+        } finally {
+          r.latency = performance.now() - started
+          r.pending = null
+        }
       }
-    }
 
-    async function stop(reason) {
-      const current = run
-      if (!current) return
-      run = null
-      clearInterval(current.timer)
-      current.stopping = true
-      try {
-        if (reason === 'cancel') {
-          current.abort.abort()
-          safePartial(current, '')
+      function tick(r) {
+        if (r.phase !== 'recording' || !valid(r)) return
+        if (performance.now() - r.lastAudio > 2500) return end(r, 'lost')
+        const wave = r.wave
+        const seconds = wave.count / RATE
+        show(r.owner, {
+          phase: 'recording', code: r.slow ? 'waiting' : 'recording',
+          seconds: Math.floor(seconds), peak: wave.peak, cloud: r.catalog.cloud,
+        })
+        wave.peak = 0
+        if (r.pending || seconds < 0.35) return
+        // Avoid making the final wait for a preview unlikely to finish before the cap.
+        // For short recordings still offer an early first result.
+        const remainingMs = (wave.limit - wave.count) * 1000 / RATE
+        if (r.lastPass && remainingMs <= Math.min(3500, Math.max(1200, r.latency + TICK))) return
+        // Start with short feedback cycles. Keep at most one full-prefix pass in flight.
+        const interval = Math.max(1200, Math.min(4000, seconds * 250), Math.min(6000, r.latency * 1.5))
+        if (r.lastPass && (wave.count - r.lastPass) * 1000 < RATE * interval) return
+        r.lastPass = wave.count
+        r.pending = preview(r)
+      }
+
+      async function finish(r, limit = false) {
+        if (run !== r || r.phase === 'finishing') return
+        if (r.phase !== 'recording' || r.wave.count < MIN_SAMPLES) return end(r, 'short')
+        r.phase = 'finishing'
+        closeCapture(r)
+        if (!valid(r)) return
+        show(r.owner, { phase: 'finishing', code: limit ? 'limit' : 'finishing', cloud: r.catalog.cloud })
+        if (r.pending) {
+          // Cancelling active local inference can restart the Host's recognizer.
+          // Drain a useful result briefly, then prioritize the padded final pass.
+          r.handoff = setTimeout(() => r.job?.abort(), 1500)
+          await r.pending
+          clearTimeout(r.handoff)
+          if (!valid(r)) return
+        }
+        try {
+          const text = await recognize(r, true)
+          if (!valid(r)) return
+          if (!text) return end(r, 'empty')
+          end(r, replace(r, text) ? undefined : 'conflict')
+        } catch (error) {
+          end(r, error?.message === 'timeout' ? 'timeout' : 'failed')
+        }
+      }
+
+      async function boot(r) {
+        if (!valid(r)) return
+        let failure = 'noService'
+        try {
+          r.catalog = checkCatalog(await r.remote.catalog())
+          if (!valid(r)) return
+          failure = 'unavailable'
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+            video: false,
+          })
+          if (run !== r) return stopTracks(stream)
+          r.stream = stream
+          const tracks = stream.getAudioTracks()
+          if (!tracks.length || tracks.some(t => t.readyState === 'ended')) return end(r, 'lost')
+          for (const track of tracks) track.onended = () => end(r, 'lost')
+          const context = r.context = new AudioContext()
+          if (context.state === 'suspended') await context.resume()
+          if (!valid(r)) return
+          if (context.state !== 'running') return end(r, 'unavailable')
+          r.wave = new Wave(context.sampleRate, r.catalog)
+          r.source = context.createMediaStreamSource(stream)
+          r.processor = context.createScriptProcessor(2048, 1, 1)
+          r.gain = context.createGain()
+          r.gain.gain.value = 0
+          // Silent stream sink, never the speakers. Keep browser echo cancellation enabled.
+          r.sink = context.createMediaStreamDestination()
+          r.processor.onaudioprocess = event => {
+            if (run !== r || r.phase !== 'recording') return
+            try {
+              if (!tracks.some(t => t.muted)) r.lastAudio = performance.now()
+              r.wave.push(event.inputBuffer.getChannelData(0))
+              if (r.wave.count >= r.wave.limit) void finish(r, true)
+            } catch { end(r, 'lost') }
+          }
+          r.source.connect(r.processor)
+          r.processor.connect(r.gain)
+          r.gain.connect(r.sink)
+          clearTimeout(r.startTimer)
+          r.phase = 'recording'
+          r.lastAudio = performance.now()
+          r.deadline = setTimeout(() => { void finish(r, true) }, 1000 * r.wave.limit / RATE)
+          r.tick = setInterval(() => tick(r), TICK)
+          show(r.owner, { phase: 'recording', code: 'recording', cloud: r.catalog.cloud })
+        } catch (error) {
+          if (['NotAllowedError', 'SecurityError'].includes(error?.name)) failure = 'denied'
+          if (['preparing', 'tooSmall'].includes(error?.message)) failure = error.message
+          end(r, failure)
+        }
+      }
+
+      function begin(owner, trigger) {
+        if (run || !owners.has(owner) || composing || dialogOpen()) return
+        if (!writable(owner)) return show(owner, { code: 'busy' })
+        const remote = injected || service(ctx)
+        if (!remote) return show(owner, { code: 'noService' })
+        const span = safely(() => owner.api.captureInsertion())
+        if (!Number.isSafeInteger(span?.start) || !Number.isSafeInteger(span.draftRev)) {
+          return show(owner, { code: 'busy' })
+        }
+        const r = run = {
+          owner, remote, ...trigger, span: { start: span.start, end: span.start, draftRev: span.draftRev },
+          partial: '', phase: 'starting', lastPass: 0, latency: 0,
+        }
+        show(owner, { phase: 'starting', code: 'starting' })
+        r.startTimer = setTimeout(() => end(r, 'timeout'), 20000)
+        // A brief chord window avoids opening the mic for Alt+Tab and menu shortcuts.
+        if (r.key === 'Alt') r.holdTimer = setTimeout(() => { void boot(r) }, 110)
+        else void boot(r)
+      }
+
+      function interrupt() {
+        composing = false
+        if (run) end(run, 'interrupted')
+      }
+
+      function targetedOwner(event) {
+        const target = event.target
+        const editor = target?.closest?.(EDITOR)
+        for (const owner of owners) {
+          if (!visible(owner)) continue
+          const button = owner.button.current
+          if (button === target) return owner
+          if (!editor) continue
+          const card = button.closest(CARD)
+          if (card ? card.contains(editor) : owners.size === 1) return owner
+        }
+      }
+
+      function consume(event) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
+
+      function keydown(event) {
+        const key = event.key
+        if (run && key === 'Escape') {
+          consume(event)
+          return end(run, 'cancelled', true)
+        }
+        if (composing || event.isComposing || event.keyCode === 229 || key === 'Process') return
+        if (run) {
+          if (key === 'Enter') {
+            consume(event)
+            if (run.phase !== 'finishing' && run.key) end(run, 'cancelled', true)
+            return
+          }
+          if (key === run.key) { if (event.repeat) consume(event); return }
+          if (run.phase !== 'finishing' && run.key) end(run, 'cancelled', true)
           return
         }
-        store.set({ phase: 'transcribing' })
-        await closeCapture(current)
-        const end = current.total
-        const pending = end - current.segStart
-        let text = ''
-        if (pending >= RATE * 0.15) {
-          try {
-            // Pad the tail with a little silence: capture stops on keyup, and without a
-            // quiet tail the model tends to clip the final syllable.
-            const samples = slice(current, current.segStart, end)
-            const padded = new Float32Array(samples.length + Math.round(RATE * 0.15))
-            padded.set(samples)
-            text = await transcribeSamples(current, current.remote, padded)
-          } catch (error) {
-            if (!current.abort.signal.aborted) store.set({ error: failureText(error, copy.failed) })
-          }
+        if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.shiftKey ||
+            (event.altKey && key !== 'Alt') || event.getModifierState?.('AltGraph')) return
+        if (key !== ' ' && (hotkey === 'off' || key !== hotkey)) return
+        const owner = targetedOwner(event)
+        if (!owner || (key === ' ' && event.target !== owner.button.current) || dialogOpen()) return
+        consume(event)
+        begin(owner, { key, code: event.code })
+      }
+
+      function keyup(event) {
+        if (!run?.key || run.phase === 'finishing') return
+        if (event.code && run.code ? event.code !== run.code : event.key !== run.key) return
+        consume(event)
+        void finish(run)
+      }
+
+      function pointerDown(owner, event) {
+        if (run || event.button !== 0 || event.isPrimary === false) return
+        event.preventDefault()
+        begin(owner, { pointer: event.pointerId })
+        if (run?.owner === owner) safely(() => owner.button.current.setPointerCapture(event.pointerId))
+      }
+
+      function pointerEnd(event) {
+        if (run?.pointer == null || event.pointerId !== run.pointer || run.phase === 'finishing') return
+        if (event.type === 'pointerup') void finish(run)
+        else end(run, 'cancelled', true)
+      }
+
+      function listen() {
+        const bindings = [
+          [window, 'keydown', keydown], [window, 'keyup', keyup],
+          [window, 'pointerup', pointerEnd], [window, 'pointercancel', pointerEnd],
+          [window, 'lostpointercapture', pointerEnd],
+          [window, 'blur', interrupt], [window, 'pagehide', interrupt],
+          [document, 'freeze', interrupt], [document, 'visibilitychange', () => { if (document.hidden) interrupt() }],
+          [document, 'focusin', event => { if (run && targetedOwner(event) !== run.owner) interrupt() }],
+          [document, 'compositionstart', () => { interrupt(); composing = true }],
+          [document, 'compositionend', () => { composing = false }],
+          [document, 'beforeinput', () => { if (run && !run.writing) end(run, 'conflict') }],
+        ]
+        for (const [node, type, fn] of bindings) node.addEventListener(type, fn, true)
+        return () => {
+          for (const [node, type, fn] of bindings) node.removeEventListener(type, fn, true)
+          owners.forEach(owner => clearTimeout(owner.noticeTimer))
+          owners.clear()
+          interrupt()
         }
-        // The closing pass sees the whole utterance, so it replaces every earlier guess.
-        if (text) safePartial(current, tidy(text))
-      } finally {
-        await closeCapture(current).catch(() => undefined)
-        current.region = null
-        current.touched = false
-        current.chunks = []
-        store.set({ phase: 'idle', text: '', partial: '', elapsedMs: 0 })
+      }
+
+      function attach(owner) {
+        owners.add(owner)
+        // React may reuse the indicator instance for a different session.
+        owner.update({ phase: 'idle' })
+        owner.setHotkey(hotkey)
+        return () => {
+          owners.delete(owner)
+          clearTimeout(owner.noticeTimer)
+          if (run?.owner === owner) interrupt()
+        }
+      }
+
+      function changed(owner, locked) {
+        owner.locked = locked
+        if (run?.owner === owner && !run.writing) valid(run)
+      }
+
+      function choose(owner, key) {
+        if (run || !HOTKEYS.includes(key)) return
+        hotkey = key
+        for (const item of owners) item.setHotkey(key)
+        try { window.localStorage.setItem(PREF, key) } catch { show(owner, { code: 'temporary' }) }
+      }
+
+      function connect() {
+        // Some Host versions gate the speech namespace behind explicit injection.
+        const scope = safely(() => ctx.inject(['remote.speech'], inner => {
+          const ref = service(inner)
+          injected = ref
+          inner.effect?.(() => () => {
+            if (injected === ref) injected = null
+            if (run && run.remote === ref) end(run, 'noService')
+          })
+        }))
+        return () => { injected = null; safely(() => scope?.dispose()) }
+      }
+
+      return { attach, changed, choose, pointerDown, connect, listen }
+    }
+
+    const MIC = 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3ZM5 11v1a7 7 0 0 0 14 0v-1M12 19v3'
+    function indicator(flow) {
+      return function Indicator(props) {
+        const [state, update] = React.useState({ phase: 'idle' })
+        const [key, setHotkey] = React.useState('Alt')
+        const button = React.useRef(null)
+        const owner = React.useMemo(() => ({
+          api: props.inputActions, button, update, setHotkey,
+        }), [props.inputActions, props.sessionId])
+        const inputPhase = props.useInput?.(s => s?.phase)
+        React.useLayoutEffect(() => flow.attach(owner), [owner])
+        React.useLayoutEffect(() => flow.changed(owner, props.locked || BUSY.has(inputPhase)))
+
+        const t = labels()
+        const recording = state.phase === 'recording'
+        const active = state.phase !== 'idle'
+        const error = !active && state.code && !['cancelled', 'short'].includes(state.code)
+        const color = error ? 'var(--dsw-alias-state-error-primary, #ce4545)'
+          : active ? 'var(--dsw-alias-brand-primary, #4d6bfe)'
+            : 'var(--dsw-alias-label-secondary, #808080)'
+        const border = 'var(--dsw-alias-border-l1, #aaa8)'
+        const title = [state.code ? t[state.code] : t.hint, state.kept && t.kept].filter(Boolean).join(' · ')
+        const label = state.code ? [state.cloud && t.cloud, title, recording && ((state.seconds || 0) + 's')].filter(Boolean).join(' · ')
+          : key === 'off' ? t.mouse : key
+        const common = {
+          display: 'inline-flex', alignItems: 'center', font: 'inherit', fontSize: 12,
+          background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer',
+        }
+        return h('span', {
+          style: {
+            ...common, color, border: '1px solid ' + (active || error ? color : border),
+            borderRadius: 99, pointerEvents: 'auto', maxWidth: 'min(260px, 42vw)',
+            background: active ? 'color-mix(in srgb, currentColor 9%, transparent)' : 'transparent',
+          },
+        },
+        h('button', {
+          ref: button, type: 'button', 'data-push-to-talk': state.phase,
+          'aria-label': title, 'aria-pressed': recording, title,
+          onPointerDown: event => flow.pointerDown(owner, event),
+          style: {
+            ...common, gap: 5, minHeight: 26, padding: '2px 7px', minWidth: 0, lineHeight: 1.4,
+            touchAction: 'none', userSelect: 'none', whiteSpace: 'nowrap', pointerEvents: 'auto',
+          },
+        },
+        h('svg', { 'aria-hidden': true, width: 15, height: 15, viewBox: '0 0 24 24',
+          stroke: 'currentColor', strokeWidth: 2, fill: 'none', strokeLinecap: 'round', style: { flexShrink: 0 } },
+        h('path', { d: MIC })),
+        h('span', { role: 'status', style: { overflow: 'hidden', textOverflow: 'ellipsis', fontVariantNumeric: 'tabular-nums' } }, label),
+        recording && h('span', { 'aria-hidden': true, style: {
+          width: 4, height: 4 + Math.min(12, Math.round((state.peak || 0) * 55)), borderRadius: 4,
+          background: 'currentColor', flexShrink: 0, transition: 'height 100ms',
+        } })),
+        !active && h('span', { style: { position: 'relative', flex: '0 0 21px', borderLeft: '1px solid ' + border } },
+          h('span', { 'aria-hidden': true, style: { display: 'block', textAlign: 'center', lineHeight: '20px' } }, '▾'),
+          h('select', {
+            'aria-label': t.shortcut, title: t.shortcut, value: key,
+            onFocus: e => { e.target.parentElement.style.outline = '2px solid currentColor' },
+            onBlur: e => { e.target.parentElement.style.outline = '' },
+            style: { position: 'absolute', inset: 0, width: '100%', height: '100%', opacity: 0, cursor: 'pointer' },
+            onChange: e => flow.choose(owner, e.target.value),
+          }, ...HOTKEYS.map(k => h('option', { key: k, value: k }, k === 'off' ? t.off : k)))))
       }
     }
-
-    // -------------------------------------------------------------- keyboard
-
-    function onKeyDown(event) {
-      const key = event.key
-      // Modifier keys are read before the composition guard: with an IME active in the
-      // composer, Chromium reports isComposing on these keydowns and Alt would be lost.
-      if (key === 'Alt' || key === 'AltGraph' || key === 'OS') {
-        if (event.repeat || altHeld) return
-        if (event.ctrlKey || event.metaKey) return
-        altHeld = true
-        store.set({ seen: key })
-        event.preventDefault()
-        begin()
-        return
-      }
-      if (!altHeld || !run) return
-      if (key === 'Escape') {
-        event.preventDefault()
-        altHeld = false
-        void stop('cancel').catch(() => undefined)
-        return
-      }
-      if (key && !MODIFIERS.has(key) && key !== 'Process') {
-        altHeld = false
-        void stop('cancel').catch(() => undefined)
-      }
-    }
-
-    function onKeyUp(event) {
-      const key = event.key
-      if (key !== 'Alt' && key !== 'AltGraph') return
-      store.set({ seen: '' })
-      if (!altHeld) return
-      altHeld = false
-      if (run) void stop('keyup').catch(() => undefined)
-    }
-
-    /** Start a dictation from the pill itself, mouse or pen. */
-    function startFromPointer() {
-      store.set({ seen: 'mouse' })
-      pointerHeld = true
-      begin()
-    }
-
-    function onPointerDownCapture(event) {
-      const target = event.target
-      if (target && target.closest && target.closest('[data-push-to-talk]')) return
-      if (run) return
-      const pill = document.querySelector('[data-push-to-talk]')
-      if (!pill) return
-      const rect = pill.getBoundingClientRect()
-      if (rect.width < 1 || rect.height < 1) return
-      const x = event.clientX
-      const y = event.clientY
-      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return
-      event.preventDefault()
-      startFromPointer()
-    }
-
-    function onPointerUpCapture() {
-      if (!pointerHeld) return
-      pointerHeld = false
-      store.set({ seen: '' })
-      if (run) void stop('keyup').catch(() => undefined)
-    }
-
-    function onBlur() {
-      altHeld = false
-      pointerHeld = false
-      store.set({ seen: '' })
-      if (run) void stop('blur').catch(() => undefined)
-    }
-
-    function onVisibility() {
-      if (document.hidden && run) onBlur()
-    }
-
-    // ------------------------------------------------------------ indicator
-
-    function bind(nextActions, nextLocked) {
-      actions = nextActions
-      locked = Boolean(nextLocked)
-    }
-
-    function unbind(nextActions) {
-      if (actions !== nextActions) return
-      actions = null
-      if (run) void stop('blur').catch(() => undefined)
-    }
-
-    const MIC_PATH = 'M12 4a2 2 0 0 0-2 2v6a2 2 0 0 0 4 0V6a2 2 0 0 0-2-2Zm6 8a6 6 0 0 1-12 0M12 18v3'
-
-    function Mic(color) {
-      return h('svg', {
-        'aria-hidden': true,
-        width: 14,
-        height: 14,
-        viewBox: '0 0 24 24',
-        fill: 'none',
-        stroke: color,
-        strokeWidth: 2,
-        strokeLinecap: 'round',
-        strokeLinejoin: 'round',
-        style: { flex: '0 0 auto' },
-      }, h('path', { d: MIC_PATH }))
-    }
-
-    function Indicator(props) {
-      const inputActions = props.inputActions
-      const [snapshot, setSnapshot] = React.useState(store.get)
-
-      React.useEffect(() => store.subscribe(() => setSnapshot(store.get())), [])
-      React.useEffect(() => {
-        bind(inputActions, props.locked)
-        return () => unbind(inputActions)
-      }, [inputActions, props.locked])
-
-      const error = snapshot.error
-      const label = snapshot.phase === 'starting' ? copy.starting
-        : snapshot.phase === 'recording' ? copy.recording
-          : snapshot.phase === 'transcribing' ? copy.transcribing
-            : ''
-      const color = error ? 'var(--dsw-alias-state-error-primary, #d9534f)'
-        : snapshot.phase === 'recording' ? 'var(--dsw-alias-brand-primary, #4d6bfe)'
-          : 'var(--dsw-alias-label-secondary, #888)'
-      const detail = snapshot.partial ? snapshot.partial.slice(-18) : ''
-      const text = error || label
-
-      return h('button', {
-        type: 'button',
-        role: 'status',
-        'data-push-to-talk': snapshot.phase,
-        title: error || copy.hint,
-        'aria-label': copy.hint,
-        onPointerDown: (event) => {
-          event.preventDefault()
-          startFromPointer()
-        },
-        onPointerUp: (event) => {
-          event.preventDefault()
-          pointerHeld = false
-          store.set({ seen: '' })
-          if (run) void stop('keyup').catch(() => undefined)
-        },
-        onPointerCancel: () => {
-          pointerHeld = false
-          store.set({ seen: '' })
-          if (run) void stop('keyup').catch(() => undefined)
-        },
-        style: {
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 6,
-          minHeight: 26,
-          maxWidth: 300,
-          padding: '2px 8px',
-          borderRadius: 999,
-          border: '1px solid ' + (error
-            ? 'var(--dsw-alias-state-error-primary, #d9534f)'
-            : snapshot.phase === 'recording'
-              ? 'var(--dsw-alias-brand-primary, #4d6bfe)'
-              : 'var(--dsw-alias-border-l1, #e3e3e3)'),
-          background: snapshot.phase === 'recording'
-            ? 'color-mix(in srgb, var(--dsw-alias-brand-primary, #4d6bfe) 14%, transparent)'
-            : 'transparent',
-          color: error ? 'var(--dsw-alias-state-error-primary, #d9534f)' : 'var(--dsw-alias-label-secondary, #888)',
-          font: 'inherit',
-          fontSize: 12,
-          lineHeight: 1.4,
-          cursor: 'pointer',
-          whiteSpace: 'nowrap',
-          overflow: 'hidden',
-        },
-      },
-      Mic(color),
-      text ? h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } },
-        detail ? text + ' · ' + detail : text) : null,
-      text ? null : h('kbd', {
-        style: {
-          fontSize: 10,
-          letterSpacing: '0.02em',
-          padding: '1px 4px',
-          borderRadius: 4,
-          border: '1px solid var(--dsw-alias-border-l1, #e3e3e3)',
-        },
-      }, copy.altKey),
-      // Turns green the first time a key press actually reaches the listener.
-      h('span', {
-        'aria-hidden': true,
-        style: {
-          width: 5,
-          height: 5,
-          borderRadius: 999,
-          flex: '0 0 auto',
-          background: snapshot.seen
-            ? 'var(--dsw-alias-state-success-primary, #22a06b)'
-            : 'var(--dsw-alias-border-l2, #d9d9d9)',
-        },
-      }))
-    }
-
-    // ---------------------------------------------------------------- plugin
 
     return {
       inject: ['slots', 'remote'],
       apply(ctx) {
-        ctxRef = ctx
-        // The speech namespace is gated behind an explicit service injection, so it is
-        // resolved here once and cached for `begin()`.
-        ctx.effect(() => {
-          try {
-            speechRef = ctx.get ? ctx.get('remote.speech') : null
-          } catch (_error) {
-            speechRef = null
-          }
-          if (speechRef) return () => { speechRef = null }
-          if (typeof ctx.inject !== 'function') return undefined
-          let scope = null
-          try {
-            scope = ctx.inject(['remote.speech'], (inner) => {
-              try { speechRef = inner.remote.speech } catch (_error) { speechRef = null }
-            })
-          } catch (_error) {
-            scope = null
-          }
-          return () => {
-            speechRef = null
-            try { if (scope && scope.dispose) scope.dispose() } catch (_error) { /* ignore */ }
-          }
-        }, 'push-to-talk: speech remote')
+        const flow = controller(ctx)
+        ctx.effect(flow.connect, 'push-to-talk: speech remote')
         ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
-          name: 'conversation.input.right',
-          id: NS,
-          order: 41,
-        }, Indicator))
-        ctx.effect(() => {
-          // Both window and document, in the capture phase: whichever the composer or a
-          // shortcut plugin lets through first is enough to see the Alt press.
-          window.addEventListener('keydown', onKeyDown, true)
-          window.addEventListener('keyup', onKeyUp, true)
-          document.addEventListener('keydown', onKeyDown, true)
-          document.addEventListener('keyup', onKeyUp, true)
-          window.addEventListener('blur', onBlur)
-          document.addEventListener('visibilitychange', onVisibility)
-          // The composer bar may sit under an ancestor with `pointer-events: none`, so the
-          // pill is also reachable through a coordinate hit test on capture.
-          document.addEventListener('pointerdown', onPointerDownCapture, true)
-          document.addEventListener('pointerup', onPointerUpCapture, true)
-          document.addEventListener('pointercancel', onPointerUpCapture, true)
-          return () => {
-            window.removeEventListener('keydown', onKeyDown, true)
-            window.removeEventListener('keyup', onKeyUp, true)
-            document.removeEventListener('keydown', onKeyDown, true)
-            document.removeEventListener('keyup', onKeyUp, true)
-            window.removeEventListener('blur', onBlur)
-            document.removeEventListener('visibilitychange', onVisibility)
-            document.removeEventListener('pointerdown', onPointerDownCapture, true)
-            document.removeEventListener('pointerup', onPointerUpCapture, true)
-            document.removeEventListener('pointercancel', onPointerUpCapture, true)
-            if (run) void stop('blur').catch(() => undefined)
-          }
-        }, 'push-to-talk: keyboard capture')
+          name: 'conversation.input.right', id: 'push-to-talk', order: 41,
+        }, indicator(flow)))
+        ctx.effect(flow.listen, 'push-to-talk: input and lifecycle')
       },
     }
   },

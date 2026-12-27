@@ -1,6 +1,6 @@
 {
   "name": "dsh-live-dictation",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "按住 Alt 说话：文字边说边出现在 DeepSeek Harness 的输入框里，并整段持续自我修正，松手即定稿。",
   "type": "module",
   "license": "MIT",
@@ -44,7 +44,8 @@
     "docs",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "publishConfig": {
     "access": "public"
@@ -60,5 +61,9 @@
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "bench": "node scripts/bench.mjs"
   }
 }
